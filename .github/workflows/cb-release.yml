@@ -1,0 +1,80 @@
+# Build patched Flink CDC pipeline connector JARs and publish them as GitHub
+# release assets. Triggered by tags matching `v*-cb.*` so the upstream Apache
+# CI workflows are unaffected.
+#
+# Tag scheme: v<upstream-version>-cb.<n>
+#   e.g. v3.6.0-cb.1, v3.6.0-cb.2 (for re-spins)
+#
+# Downstream consumer: cb-workspace's flink-cdc-poc Dockerfile pulls the
+# resulting JARs by URL — no Maven needed inside the runtime image.
+
+name: cb-release
+
+on:
+  push:
+    tags:
+      - 'v*-cb.*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: maven
+
+      - name: Build patched connectors
+        run: |
+          mvn package \
+            -pl flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-postgres,flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-starrocks \
+            -am \
+            -DskipTests \
+            -Dspotless.check.skip=true \
+            -Dcheckstyle.skip=true \
+            -B
+
+      - name: Stage release artifacts
+        id: stage
+        run: |
+          set -eux
+          # Flink ABI suffix matches the upstream Maven Central naming.
+          # Pinned for now; bump when we rebase onto a different Flink line.
+          FLINK_ABI=1.20
+          CDC_VERSION=$(mvn -B -q -Dexec.executable=echo -Dexec.args='${project.version}' --non-recursive exec:exec)
+          mkdir -p dist
+          cp flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-postgres/target/flink-cdc-pipeline-connector-postgres-${CDC_VERSION}.jar \
+             dist/flink-cdc-pipeline-connector-postgres-${CDC_VERSION}-${FLINK_ABI}.jar
+          cp flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-starrocks/target/flink-cdc-pipeline-connector-starrocks-${CDC_VERSION}.jar \
+             dist/flink-cdc-pipeline-connector-starrocks-${CDC_VERSION}-${FLINK_ABI}.jar
+          (cd dist && sha256sum *.jar > SHA256SUMS)
+          ls -la dist/
+          echo "version=${CDC_VERSION}" >> $GITHUB_OUTPUT
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          body: |
+            Patched Flink CDC pipeline connectors (postgres + starrocks).
+
+            Base: upstream Flink CDC ${{ steps.stage.outputs.version }}
+            Patches:
+              - postgres: TIMESTAMPTZ -> TIMESTAMP_LTZ (backport of upstream PR #4181)
+              - starrocks: strip non-literal column defaults during DDL conversion
+
+            Maintained for cb's POC pipeline. Not for general use.
+          files: |
+            dist/*.jar
+            dist/SHA256SUMS
+          prerelease: false
+          draft: false
