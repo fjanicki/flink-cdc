@@ -480,6 +480,17 @@ public class StarRocksUtils {
             return null;
         }
 
+        // Drop any default expression that StarRocks cannot evaluate as a
+        // literal:
+        //   - function calls:  now(), nextval(...), uuid_generate_v4()
+        //   - postgres casts:  'PENDING'::text, '2024-01-01'::date
+        // For a CDC sink the column-level default is unused — every row
+        // arrives with its actual source value — so dropping the default
+        // keeps DDL valid without changing data semantics.
+        if (defaultValue.contains("(") || defaultValue.contains("::")) {
+            return null;
+        }
+
         if (dataType instanceof org.apache.flink.cdc.common.types.LocalZonedTimestampType
                 || dataType instanceof org.apache.flink.cdc.common.types.TimestampType
                 || dataType instanceof org.apache.flink.cdc.common.types.ZonedTimestampType) {
