@@ -193,6 +193,50 @@ public class IcebergMetadataApplier implements MetadataApplier {
                         "Spend {} ms to create iceberg table {}",
                         System.currentTimeMillis() - startTimestamp,
                         tableIdentifier);
+            } else {
+                // [cb patch B] Defensive: target table already exists. Diff
+                // its schema against the incoming CreateTableEvent and ADD
+                // any columns missing on the Iceberg side. Without this the
+                // CreateTableEvent is silently dropped when the table exists,
+                // so columns added in Postgres between Flink restarts never
+                // reach Iceberg: Flink CDC's PG source resets its in-memory
+                // schema cache on TM restart, and the first pgoutput Relation
+                // message per table is emitted as a fresh CreateTableEvent
+                // instead of AddColumnEvent.
+                Table existingTable = catalog.loadTable(tableIdentifier);
+                Schema existingSchema = existingTable.schema();
+                List<Column> missing = new ArrayList<>();
+                for (Column incoming : cdcSchema.getColumns()) {
+                    if (existingSchema.findField(incoming.getName()) == null) {
+                        missing.add(incoming);
+                    }
+                }
+
+                if (missing.isEmpty()) {
+                    LOG.info(
+                            "Table {} already exists and schema is in sync with incoming "
+                                    + "CreateTableEvent; no-op.",
+                            tableIdentifier);
+                } else {
+                    List<String> missingNames = new ArrayList<>();
+                    UpdateSchema updateSchema = existingTable.updateSchema();
+                    for (Column column : missing) {
+                        Type icebergType =
+                                FlinkSchemaUtil.convert(
+                                        DataTypeUtils.toFlinkDataType(column.getType())
+                                                .getLogicalType());
+                        updateSchema.addColumn(
+                                column.getName(), icebergType, column.getComment());
+                        missingNames.add(column.getName());
+                    }
+                    updateSchema.commit();
+                    LOG.info(
+                            "Reconciled schema for {} via Iceberg updateSchema().addColumn "
+                                    + "for {} missing column(s): {}",
+                            tableIdentifier,
+                            missing.size(),
+                            missingNames);
+                }
             }
         } catch (Exception e) {
             throw new SchemaEvolveException(event, e.getMessage(), e);

@@ -155,6 +155,99 @@ public class StarRocksMetadataApplier implements MetadataApplier {
             catalog.createDatabase(starRocksTable.getDatabaseName(), true);
         }
 
+        // [cb patch B] Defensive: if the target table already exists, diff its
+        // schema against the incoming CreateTableEvent and emit ALTER TABLE
+        // ADD COLUMN for any columns missing on the StarRocks side. Without
+        // this, the upstream `createTable(..., ignoreIfExists=true)` is a
+        // silent no-op when the table exists, so columns added in Postgres
+        // between Flink restarts get silently dropped at the sink:
+        // Flink CDC's PG source resets its in-memory schema cache on TM
+        // restart, and the first pgoutput Relation message per table is
+        // emitted as a fresh CreateTableEvent instead of AddColumnEvent.
+        StarRocksTable existingTable = null;
+        try {
+            existingTable =
+                    catalog.getTable(
+                                    starRocksTable.getDatabaseName(),
+                                    starRocksTable.getTableName())
+                            .orElse(null);
+        } catch (StarRocksCatalogException e) {
+            LOG.warn(
+                    "Failed to look up existing table {}.{} for defensive schema diff; "
+                            + "falling back to create-if-not-exists.",
+                    starRocksTable.getDatabaseName(),
+                    starRocksTable.getTableName(),
+                    e);
+        }
+
+        if (existingTable != null) {
+            List<Column> missing = new ArrayList<>();
+            for (Column incoming : createTableEvent.getSchema().getColumns()) {
+                if (existingTable.getColumn(incoming.getName()) == null) {
+                    missing.add(incoming);
+                }
+            }
+
+            if (missing.isEmpty()) {
+                LOG.info(
+                        "Table {}.{} already exists and schema is in sync with incoming "
+                                + "CreateTableEvent; no-op.",
+                        starRocksTable.getDatabaseName(),
+                        starRocksTable.getTableName());
+                return;
+            }
+
+            List<StarRocksColumn> addColumns = new ArrayList<>();
+            List<String> missingNames = new ArrayList<>();
+            for (Column column : missing) {
+                StarRocksColumn.Builder b =
+                        new StarRocksColumn.Builder()
+                                .setColumnName(column.getName())
+                                .setOrdinalPosition(-1)
+                                .setColumnComment(column.getComment())
+                                .setDefaultValue(
+                                        StarRocksUtils.convertInvalidTimestampDefaultValue(
+                                                column.getDefaultValueExpression(),
+                                                column.getType()));
+                toStarRocksDataType(column, false, b);
+                addColumns.add(b.build());
+                missingNames.add(column.getName());
+            }
+
+            LOG.info(
+                    "Table {}.{} already exists with {} missing column(s) {} vs incoming "
+                            + "CreateTableEvent. Reconciling via ALTER ADD COLUMN.",
+                    starRocksTable.getDatabaseName(),
+                    starRocksTable.getTableName(),
+                    addColumns.size(),
+                    missingNames);
+
+            try {
+                catalog.alterAddColumns(
+                        starRocksTable.getDatabaseName(),
+                        starRocksTable.getTableName(),
+                        addColumns,
+                        schemaChangeConfig.getTimeoutSecond());
+                LOG.info(
+                        "Successful to reconcile schema for {}.{} via ALTER ADD COLUMN: {}",
+                        starRocksTable.getDatabaseName(),
+                        starRocksTable.getTableName(),
+                        missingNames);
+            } catch (StarRocksCatalogException e) {
+                LOG.error(
+                        "Failed to reconcile schema for {}.{} via ALTER ADD COLUMN: {}",
+                        starRocksTable.getDatabaseName(),
+                        starRocksTable.getTableName(),
+                        missingNames,
+                        e);
+                throw new SchemaEvolveException(
+                        createTableEvent,
+                        "Failed to reconcile existing-table schema via ALTER ADD COLUMN",
+                        e);
+            }
+            return;
+        }
+
         try {
             catalog.createTable(starRocksTable, true);
             LOG.info("Successful to create table, event: {}", createTableEvent);

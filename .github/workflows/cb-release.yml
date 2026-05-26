@@ -36,7 +36,7 @@ jobs:
       - name: Build patched connectors
         run: |
           mvn package \
-            -pl flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-postgres,flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-starrocks \
+            -pl flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-postgres,flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-starrocks,flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-iceberg \
             -am \
             -DskipTests \
             -Dspotless.check.skip=true \
@@ -52,10 +52,10 @@ jobs:
           FLINK_ABI=1.20
           CDC_VERSION=$(mvn -B -q -Dexec.executable=echo -Dexec.args='${project.version}' --non-recursive exec:exec)
           mkdir -p dist
-          cp flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-postgres/target/flink-cdc-pipeline-connector-postgres-${CDC_VERSION}.jar \
-             dist/flink-cdc-pipeline-connector-postgres-${CDC_VERSION}-${FLINK_ABI}.jar
-          cp flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-starrocks/target/flink-cdc-pipeline-connector-starrocks-${CDC_VERSION}.jar \
-             dist/flink-cdc-pipeline-connector-starrocks-${CDC_VERSION}-${FLINK_ABI}.jar
+          for art in postgres starrocks iceberg; do
+            cp flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-${art}/target/flink-cdc-pipeline-connector-${art}-${CDC_VERSION}.jar \
+               dist/flink-cdc-pipeline-connector-${art}-${CDC_VERSION}-${FLINK_ABI}.jar
+          done
           (cd dist && sha256sum *.jar > SHA256SUMS)
           ls -la dist/
           echo "version=${CDC_VERSION}" >> $GITHUB_OUTPUT
@@ -65,12 +65,13 @@ jobs:
         with:
           name: ${{ github.ref_name }}
           body: |
-            Patched Flink CDC pipeline connectors (postgres + starrocks).
+            Patched Flink CDC pipeline connectors (postgres + starrocks + iceberg).
 
             Base: upstream Flink CDC ${{ steps.stage.outputs.version }}
             Patches:
               - postgres: TIMESTAMPTZ -> TIMESTAMP_LTZ (backport of upstream PR #4181)
               - starrocks: strip non-literal column defaults during DDL conversion
+              - starrocks + iceberg: defensive CreateTable diff-and-alter (patch B)
 
             Maintained for cb's POC pipeline. Not for general use.
           files: |
